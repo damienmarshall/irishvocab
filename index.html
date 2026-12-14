@@ -7,6 +7,11 @@
   <title>Irish Vocab Learner – Flashcard Sync</title>
   <meta name="description"
     content="Sync and review your Irish vocabulary flashcards saved from focloir.ie. Sign in with Google to access your words across all your devices.">
+  <!-- PWA: installable on Android so the share sheet can capture words. -->
+  <link rel="manifest" href="site.webmanifest">
+  <meta name="theme-color" content="#009a44">
+  <meta name="apple-mobile-web-app-capable" content="yes">
+  <meta name="apple-mobile-web-app-status-bar-style" content="default">
   <link href="https://fonts.googleapis.com/css2?family=Outfit:wght@300;400;600;700&display=swap" rel="stylesheet">
   <style>
     /* ── Design Tokens ── */
@@ -2259,6 +2264,33 @@
           <button type="button" class="btn btn-primary btn-sm" id="qa-bulk-add">Add all</button>
         </div>
       </div>
+
+      <!-- Capture from anywhere: share sheet (iOS/Android) + paste box -->
+      <div class="quickadd-panel" id="capture-panel" style="margin-top:1rem;">
+        <div class="custom-card-header">
+          <h3>Capture from anywhere</h3>
+          <p>Save a word you meet while reading — add the translation later in Review.</p>
+        </div>
+
+        <div class="capture-row" style="display:flex; gap:0.5rem; align-items:center;">
+          <input type="text" id="capture-word" class="bulk-input" style="flex:1; min-width:0;"
+            placeholder="Paste a word…" autocapitalize="off" autocorrect="off" spellcheck="false">
+          <button type="button" class="btn btn-primary btn-sm" id="capture-save">Save</button>
+        </div>
+        <span id="capture-status" class="quickadd-status" role="status" aria-live="polite"></span>
+
+        <div class="capture-setup" style="margin-top:1rem; padding-top:1rem; border-top:1px solid rgba(0,0,0,0.06);">
+          <p style="font-weight:600; margin-bottom:0.3rem;">Capture from the share sheet on your phone</p>
+          <p style="font-size:0.85rem; color:var(--text-muted); margin-bottom:0.6rem;">
+            Select any text → <strong>Share…</strong> → Irish Vocab → it's saved.
+          </p>
+          <div style="display:flex; gap:0.5rem; flex-wrap:wrap;">
+            <button type="button" class="btn btn-outline btn-sm" id="capture-setup-ios">📱 Set up iPhone</button>
+            <button type="button" class="btn btn-outline btn-sm" id="capture-setup-android">🤖 Set up Android</button>
+          </div>
+          <p id="capture-setup-hint" class="quickadd-status" style="margin-top:0.5rem;"></p>
+        </div>
+      </div>
     </div>
 
     <!-- ── Snap ── its own tab, shown only to allow-listed accounts ── -->
@@ -2323,6 +2355,14 @@
 
     <!-- ── Review ── -->
     <div class="tab-panel" id="panel-review" role="tabpanel" aria-labelledby="tab-btn-review" data-panel="review">
+      <div class="spaced-rep-panel" id="captured-panel" style="margin-bottom:1rem;">
+        <div class="custom-card-header">
+          <h3>Captured words</h3>
+          <p>Words saved from the share sheet. Add a translation to turn them into flashcards.</p>
+        </div>
+        <div id="captured-list" class="spaced-rep-list"></div>
+      </div>
+
       <div class="spaced-rep-panel" id="spaced-rep-panel">
         <div class="custom-card-header">
           <h3>Spaced repetition</h3>
@@ -2997,6 +3037,7 @@
       updateStats(activeWords);
       renderSpacedRepPanel();
       renderWordGrid(activeWords);
+      renderCapturedWords();
 
       if (activeWords.length === 0) {
         document.getElementById('viewer-empty').style.display = 'block';
@@ -3577,6 +3618,234 @@ function getDueWords(wordsList) {
 
       if (!resp.ok) throw new Error(await resp.text());
       pendingReviewUpdates = [];
+    }
+
+    // ── Capture from anywhere ─────────────────────────────
+    // The mobile capture paths (iOS Shortcut, Android PWA share target, web
+    // Quick Capture) all POST to the Worker's /bookmark endpoint with a
+    // personal token stored on user_settings. The Worker writes the word into
+    // the regular flashcards table tagged 'bookmarklet' with no translation;
+    // the user adds the translation in the Captured words section above.
+
+    const BOOKMARK_WORKER_URL = 'https://irish-learner-ocr.marshall-damien.workers.dev';
+    // The base iOS Shortcut, created once in the Shortcuts app and shared as an
+    // iCloud link — see docs/ios_shortcut.md. The shortcut reads the user's
+    // token from the clipboard, so the Setup button copies it first.
+    const IOS_SHORTCUT_URL = '';
+
+    let bookmarkToken = null;
+    let deferredInstallPrompt = null;
+
+    async function ensureBookmarkToken() {
+      if (bookmarkToken) return bookmarkToken;
+      if (!activeSession || !activeSession.user_id) return null;
+
+      try {
+        const resp = await fetch(`${SUPABASE_URL}/rest/v1/user_settings?user_id=eq.${activeSession.user_id}&select=bookmark_token`, {
+          headers: {
+            'apikey': SUPABASE_ANON_KEY,
+            'Authorization': `Bearer ${activeSession.access_token}`,
+            'Content-Type': 'application/json',
+          },
+        });
+        if (resp.ok) {
+          const rows = await resp.json();
+          if (rows && rows[0] && rows[0].bookmark_token) {
+            bookmarkToken = rows[0].bookmark_token;
+            return bookmarkToken;
+          }
+        }
+      } catch (err) {
+        console.warn('Could not read bookmark token:', err);
+      }
+
+      // No token yet — create one. crypto.randomUUID is available in secure
+      // contexts (https) and in the extension.
+      const token = (crypto.randomUUID && crypto.randomUUID()) ||
+        ('bm-' + Date.now() + '-' + Math.random().toString(36).slice(2));
+      try {
+        const resp = await fetch(`${SUPABASE_URL}/rest/v1/user_settings?on_conflict=user_id`, {
+          method: 'POST',
+          headers: {
+            'apikey': SUPABASE_ANON_KEY,
+            'Authorization': `Bearer ${activeSession.access_token}`,
+            'Content-Type': 'application/json',
+            'Prefer': 'resolution=merge-duplicates',
+          },
+          body: JSON.stringify({ user_id: activeSession.user_id, bookmark_token: token }),
+        });
+        if (resp.ok) {
+          bookmarkToken = token;
+          return bookmarkToken;
+        }
+      } catch (err) {
+        console.warn('Could not create bookmark token:', err);
+      }
+      return null;
+    }
+
+    async function captureWord(word) {
+      const token = await ensureBookmarkToken();
+      if (!token) return { ok: false, error: 'not signed in' };
+      const resp = await fetch(`${BOOKMARK_WORKER_URL.replace(/\/$/, '')}/bookmark`, {
+        method: 'POST',
+        headers: { 'Content-Type': 'application/json' },
+        body: JSON.stringify({ token, word, url: location.href, title: document.title }),
+      });
+      const data = await resp.json().catch(() => ({}));
+      return { ok: resp.ok && data.ok, added: data.added, error: data.error, word: data.word };
+    }
+
+    function renderCapturedWords() {
+      const listEl = document.getElementById('captured-list');
+      if (!listEl) return;
+      const captured = allWords.filter(w =>
+        Array.isArray(w.tags) && w.tags.includes('bookmarklet') &&
+        !(w.primary_translation || w.primaryTranslation) &&
+        !((w.senses || [])[0] && (w.senses[0].translations || []).length)
+      );
+      if (captured.length === 0) {
+        listEl.innerHTML = '<div class="spaced-rep-empty">No captured words waiting for a translation.</div>';
+        return;
+      }
+      listEl.innerHTML = captured.map((w) => `
+        <div class="spaced-rep-item" data-word="${escHtml(w.word)}" style="padding:0.75rem; border-bottom:1px solid rgba(0,0,0,0.06);">
+          <div style="display:flex; justify-content:space-between; align-items:center; gap:0.5rem; margin-bottom:0.4rem;">
+            <strong>${escHtml(w.word)}</strong>
+            ${w.url ? `<a href="${escHtml(w.url)}" target="_blank" rel="noopener" style="font-size:0.8rem; color:var(--text-muted);">source ↗</a>` : ''}
+          </div>
+          <div style="display:flex; gap:0.5rem; align-items:center;">
+            <input type="text" class="captured-trans-input" placeholder="Add translation…"
+              autocapitalize="off" autocorrect="off" spellcheck="false" style="flex:1; min-width:0;">
+            <button type="button" class="btn btn-primary btn-sm captured-trans-save">Save</button>
+          </div>
+        </div>
+      `).join('');
+
+      listEl.querySelectorAll('.captured-trans-save').forEach((btn) => {
+        btn.addEventListener('click', async () => {
+          const item = btn.closest('.spaced-rep-item');
+          const input = item.querySelector('.captured-trans-input');
+          const translation = (input.value || '').trim();
+          if (!translation) return;
+          const word = allWords.find(x => x.word.toLowerCase() === item.dataset.word.toLowerCase());
+          if (!word) return;
+          if (!Array.isArray(word.senses) || word.senses.length === 0) {
+            word.senses = [{ definition: 'General', translations: [] }];
+          }
+          word.senses[0].translations = [translation];
+          word.primary_translation = translation;
+          word.primaryTranslation = translation;
+          try {
+            await syncWordProgress(word);
+            toast(`Saved "${translation}" for ${word.word}`, 'success');
+            renderCapturedWords();
+            renderSpacedRepPanel();
+            renderWordGrid(allWords);
+          } catch (err) {
+            toast('Could not sync the translation.', 'error');
+          }
+        });
+      });
+    }
+
+    function setupCaptureUI() {
+      const saveBtn = document.getElementById('capture-save');
+      const input = document.getElementById('capture-word');
+      const statusEl = document.getElementById('capture-status');
+      const iosBtn = document.getElementById('capture-setup-ios');
+      const androidBtn = document.getElementById('capture-setup-android');
+      const hintEl = document.getElementById('capture-setup-hint');
+
+      const doCapture = async () => {
+        const word = (input.value || '').trim();
+        if (!word) {
+          statusEl.textContent = 'Type or paste a word first.';
+          statusEl.className = 'quickadd-status error';
+          return;
+        }
+        statusEl.textContent = 'Saving…';
+        statusEl.className = 'quickadd-status pending';
+        const result = await captureWord(word);
+        if (result.ok) {
+          statusEl.textContent = result.added === false
+            ? `"${result.word}" was already in your deck.`
+            : `Saved "${result.word}". Add the translation in Review.`;
+          statusEl.className = 'quickadd-status success';
+          input.value = '';
+          // The Worker wrote the row; pull it back so the Captured words list
+          // and the deck reflect it.
+          loadWords(activeSession);
+        } else {
+          statusEl.textContent = result.error === 'not signed in'
+            ? 'Sign in first.'
+            : `Not saved: ${result.error || 'unknown error'}`;
+          statusEl.className = 'quickadd-status error';
+        }
+      };
+
+      if (saveBtn) saveBtn.addEventListener('click', doCapture);
+      if (input) input.addEventListener('keydown', (e) => {
+        if (e.key === 'Enter') { e.preventDefault(); doCapture(); }
+      });
+
+      if (iosBtn) iosBtn.addEventListener('click', async () => {
+        const token = await ensureBookmarkToken();
+        if (!token) {
+          if (hintEl) { hintEl.textContent = 'Sign in first.'; hintEl.className = 'quickadd-status error'; }
+          return;
+        }
+        try {
+          await navigator.clipboard.writeText(token);
+        } catch (e) {
+          window.prompt('Copy your capture token:', token);
+        }
+        if (IOS_SHORTCUT_URL.startsWith('http')) {
+          window.open(IOS_SHORTCUT_URL, '_blank');
+          if (hintEl) {
+            hintEl.textContent = 'Token copied. Tap "Add Shortcut" in the Shortcuts app — done!';
+            hintEl.className = 'quickadd-status success';
+          }
+        } else if (hintEl) {
+          hintEl.textContent = 'Token copied. The iOS Shortcut link is not set up yet — see docs/ios_shortcut.md.';
+          hintEl.className = 'quickadd-status pending';
+        }
+      });
+
+      if (androidBtn) androidBtn.addEventListener('click', () => {
+        if (deferredInstallPrompt) {
+          deferredInstallPrompt.prompt();
+          deferredInstallPrompt.userChoice.then(() => { deferredInstallPrompt = null; });
+          if (hintEl) {
+            hintEl.textContent = 'Install the app, then select text → Share → Irish Vocab.';
+            hintEl.className = 'quickadd-status success';
+          }
+        } else if (hintEl) {
+          hintEl.textContent = 'Open this site in Chrome, tap the install icon in the address bar, then select text → Share → Irish Vocab.';
+          hintEl.className = 'quickadd-status pending';
+        }
+      });
+    }
+
+    // Android install prompt — capture it so the Setup button can trigger it.
+    window.addEventListener('beforeinstallprompt', (e) => {
+      e.preventDefault();
+      deferredInstallPrompt = e;
+    });
+
+    // Share-target entry: Android opens the PWA with ?capture=1&text=... when
+    // the user shares text to it. Pre-fill the Quick Capture box and save.
+    function handleShareTarget() {
+      const params = new URLSearchParams(location.search);
+      if (params.get('capture') !== '1') return;
+      const text = (params.get('text') || '').trim();
+      const input = document.getElementById('capture-word');
+      if (text && input) {
+        input.value = text;
+        history.replaceState(null, '', location.pathname + location.hash);
+        const saveBtn = document.getElementById('capture-save');
+        if (saveBtn) saveBtn.click();
+      }
     }
 
     function renderSpacedRepPanel() {
@@ -5610,6 +5879,16 @@ function getDueWords(wordsList) {
     document.getElementById('nav-logout-btn').addEventListener('click', signOut);
     qaInit();
     initSyncNudge();
+
+    // Capture UI + share-target entry (Android opens the PWA with
+    // ?capture=1&text=... when text is shared to it).
+    setupCaptureUI();
+    handleShareTarget();
+
+    // PWA installability (Android share-sheet capture needs an installed PWA).
+    if ('serviceWorker' in navigator) {
+      navigator.serviceWorker.register('./sw.js').catch(() => {});
+    }
 
     document.getElementById('dash-daily-sceal-btn').addEventListener('click', toggleDailySceal);
     document.getElementById('dash-vocab-packs-btn').addEventListener('click', openPacksModal);
